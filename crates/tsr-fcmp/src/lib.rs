@@ -8,6 +8,10 @@
 //! so the subnet supplies threshold nonces r_y, r_r_p (their points r_y·T, r_r_p·T) and the responses
 //! k + e·y and k − e·y; the wallet computes every other term. The result is serialized and loaded and
 //! verified with Monero's own `SpendAuthAndLinkability::read` / `verify`.
+//!
+//! Concurrent-session safety: the subnet's nonces are presignatures bound (re-randomized with a
+//! beacon drawn afterwards) to a transcript that already contains the tx hash and every wallet
+//! commitment, and the challenge is computed from that transcript, never taken from the wallet.
 
 use blake2::{Blake2b512, Digest};
 use ciphersuite::group::{ff::{Field, PrimeField}, Group, GroupEncoding};
@@ -18,7 +22,7 @@ use monero_generators::{FCMP_U, FCMP_V, T};
 use num_bigint::BigUint;
 use rand_core::OsRng;
 use tsr_chains::{big, sc, Ed25519 as TsrEd};
-use tsr_cl::registers::{Register, Subnet};
+use tsr_cl::registers::{draw_beacon, Register, Subnet};
 use tsr_cl::robust::{Robust, RobustError, Unsealed};
 
 fn to_s(k: &BigUint) -> Scalar { Scalar(sc(k)) }
@@ -68,20 +72,30 @@ pub fn threshold_sal(robust: &Robust<TsrEd>, out: &JointOutput, tx: [u8; 32], f:
     let l = input.I_tilde() * x - uu * (r_i * x);
     let (alpha, beta, delta, mu, r_z, r_p) = (Scalar::random(&mut OsRng), Scalar::random(&mut OsRng), Scalar::random(&mut OsRng),
         Scalar::random(&mut OsRng), Scalar::random(&mut OsRng), Scalar::random(&mut OsRng));
-    // subnet: two one-use nonces and their T-points
-    let (n_y, n_rp) = (robust.deal_nonce(), robust.deal_nonce());
-    let (k_y_t, b1) = robust.nonce_point(&n_y, &T(), &f.points)?;
-    let (k_rp_t, b2) = robust.nonce_point(&n_rp, &T(), &f.points)?;
-    blamed.extend(b1); blamed.extend(b2);
-    // wallet: commitments
+    // subnet: two presignatures, dealt in advance (public R0; not yet usable)
+    let (p_y, p_rp) = (robust.deal_presig(), robust.deal_presig());
+    // wallet: every challenge input that does not involve the subnet's nonces is fixed FIRST
     let x_r_i = x * r_i;
     let p = g * x + v * r_i + uu * x_r_i + t * r_p;
     let alpha_g = g * alpha;
     let a = alpha_g + v * beta + uu * (alpha * r_i + beta * x) + t * delta;
     let b = uu * (alpha * beta) + t * mu;
-    let r_o_pt = alpha_g + EdwardsPoint(k_y_t);
-    let r_p_pt = uu * r_z + EdwardsPoint(k_rp_t);
+    let uu_rz = uu * r_z;
     let r_l = input.I_tilde() * alpha - uu * r_z;
+    let mut transcript = tx.to_vec();
+    for pt in [input.O_tilde(), input.I_tilde(), input.C_tilde(), input.R(), l, p, a, b, alpha_g, uu_rz, r_l] {
+        transcript.extend_from_slice(&pt.to_bytes());
+    }
+    // then the beacon is drawn and both presignatures are bound to that transcript
+    let beacon = draw_beacon();
+    let n_y = robust.bind(p_y, &transcript, &beacon)?;
+    let n_rp = robust.bind(p_rp, &transcript, &beacon)?;
+    let (k_y_t, b1) = robust.nonce_point(&n_y, &T(), &f.points)?;
+    let (k_rp_t, b2) = robust.nonce_point(&n_rp, &T(), &f.points)?;
+    blamed.extend(b1); blamed.extend(b2);
+    let r_o_pt = alpha_g + EdwardsPoint(k_y_t);
+    let r_p_pt = uu_rz + EdwardsPoint(k_rp_t);
+    // the coordinator computes e itself from the fixed transcript and the subnet's bound nonce points
     let e = challenge(tx, &input, l, [p, a, b, r_o_pt, r_p_pt, r_l]);
     // subnet: s1 = k_y + e·y, s2 = k_rp − e·y (shares checked: s_i·G == K_i + c·Y_i)
     let (s1, b3) = robust.respond(n_y, &to_big(&e), &u, &f.responses)?;

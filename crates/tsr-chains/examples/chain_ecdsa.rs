@@ -1,6 +1,7 @@
 //! Chain demo 5: ECDSA (secp256k1: Bitcoin legacy/SegWit v0, Ethereum/EVM, XRP, Litecoin),
 //! 2-of-2 = user device share + sealed register.
-//!   subnet presignature: shares of k^{-1} via v = k·a opened (honest majority), R = k·G
+//!   subnet presignature R0 = k·G (public in advance), re-randomized after the message is fixed:
+//!     k' = k + δ, R = R0 + δ·G (Groth–Shoup 2022 §8); shares of k'^{-1} via v = k'·a opened (Bar-Ilan–Beaver)
 //!   cross term k^{-1}·x_user: MtA with the USER's own CL key (user sends Enc_u(x_u); nodes raise
 //!     it to λ_i·ρ_i and add Enc_u(λ_i β_i); user decrypts δ = x_u k^{-1} + β)
 //!   s = r·δ + Σ λ_i (ρ_i m − r β_i + r ρ_i x_i)   (reconstructed from 2t−1 nodes: degree 2t−2)
@@ -48,13 +49,18 @@ fn main() {
     let x_sh = subnet.unseal(&reg);
     let mut ok = 0;
     for round in 0..5 {
-        // ---- presignature (subnet only) ----
-        let (k_sh, r_pt) = subnet.deal_nonce();
+        // ---- presignature (subnet only, in advance): R0 = k·G public; k·a NOT opened yet ----
+        let presig = subnet.deal_presig();
         let (a_sh, _) = subnet.deal_random();
+        // ---- the message is fixed, THEN the beacon is drawn (Groth–Shoup re-randomized presignature) ----
+        let digest: [u8; 32] = Sha256::digest(format!("tsr ecdsa tx #{round}").as_bytes()).into();
+        let transcript = [Secp::enc(&x_pub), digest.to_vec()].concat();
+        let bound = subnet.bind(presig, &transcript, &draw_beacon());
+        let (k_sh, r_pt) = (bound.shares, bound.r);                // k' = k + δ, R = R0 + δ·G
         let v_sh: Vec<BigUint> = (0..nn as usize).map(|i| &k_sh[i] * &a_sh[i] % &q).collect();
-        let v = subnet.combine_k(&v_sh, 2 * t - 1);            // v = k·a (opened; a masks k)
+        let v = subnet.combine_k(&v_sh, 2 * t - 1);            // v = k'·a (opened; a masks k'; Bar-Ilan–Beaver)
         let vinv = inv(&v, &q);
-        let rho: Vec<BigUint> = a_sh.iter().map(|a| a * &vinv % &q).collect(); // shares of k^{-1}
+        let rho: Vec<BigUint> = a_sh.iter().map(|a| a * &vinv % &q).collect(); // shares of k'^{-1}
         let (beta_sh, _) = subnet.deal_random();                // MtA mask β
         // ---- MtA: k^{-1}·x_user without either side learning the other's value ----
         let ct_u = pk_u.encrypt(&x_u, &rng.gen_biguint(subnet.setup.r_bits)); // user -> subnet
@@ -70,7 +76,6 @@ fn main() {
         }
         let delta = decrypt(&subnet.ctx, &q, &acc.unwrap(), &sk_u);   // user: δ = x_u k^{-1} + β
         // ---- sign ----
-        let digest: [u8; 32] = Sha256::digest(format!("tsr ecdsa tx #{round}").as_bytes()).into();
         let m = BigUint::from_bytes_be(&digest) % &q;
         let r = BigUint::from_bytes_be(&r_pt.to_affine().x()) % &q;
         let per_node: Vec<BigUint> = (0..nn as usize).map(|i| {

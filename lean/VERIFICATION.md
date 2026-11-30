@@ -10,7 +10,7 @@
 
 Steps 3 and 6 also require the number of axiom reports to equal the number of declared theorems, so a name that fails to resolve cannot drop out silently.
 
-Last run (2026-11-30): **92 theorems + 36 theorems about extracted production code, all on `propext` / `Classical.choice` / `Quot.sound` only (one uses none); Rust identical to Lean on 2,000 fresh pairs (composition + squaring) on the production 2,331-bit discriminant.**
+Last run (2026-11-30): **105 theorems + 36 theorems about extracted production code, all on `propext` / `Classical.choice` / `Quot.sound` only (one uses none); Rust identical to Lean on 2,000 fresh pairs (composition + squaring) on the production 2,331-bit discriminant.**
 
 Toolchain: Lean `v4.36.0`, Mathlib `v4.36.0` (pinned in `lake-manifest.json`).
 
@@ -115,6 +115,26 @@ Hypotheses in the NUDUPL/NUCOMP theorems mirror the Rust code variable for varia
 | `MInv.step` | (pure) | The production loop keeps only cofactor **magnitudes** `A, B, C, D` (no `i128`). Read through the parity signs `(+A, −B; −C, +D)` (even k) / all signs flipped (odd k), each magnitude step `C' = A + q·C` *is* the signed step `a − q·c`, so `MInv.step` is derived from `LInv.step`. The final theorem is stated in terms of the signed matrix. |
 | `LInv.step`, `LInv.k_le` | (pure) | One accepted Euclid step preserves the invariant. The growth bound `2^k ≤ 2(|a|+|b|)(|c|+|d|)` caps the step counter at 127, so the `u32` counter cannot overflow. |
 | `repeat20_spec` | `[v; 20]` | The array initialiser never panics, proved from hax's own model of `core::array::repeat`. |
+
+### 10. Signing with bound, re-randomized presignatures (`TSR/Signing.lean`; proof in `docs/SIGNING-AND-UNSEAL-PROOFS.md` §A, §B)
+
+| Theorem | Statement |
+|---|---|
+| `bound_share_check` | The coordinator's per-share check `s_i·G = K'_i + c·X_i` against the re-randomized commitment is exact. |
+| `rerand_fiber_card` | Whatever presignature and offset the adversary fixed before the public randomness is drawn, the final nonce is uniform. |
+| `presig_sim_bijective`, `presig_sim_response`, `presig_sim_verifies` | The simulator's presignatures and challenges have the real joint distribution, its responses equal the real ones, and they verify. |
+| `presig_reuse_reveals_key` | One presignature used in two sessions with different challenges reveals the key (why reuse is refused). |
+| `ros_combination` | The linear identity behind the ROS attack on unbound nonces. |
+| `optimistic_accept_sound` | Optimistic unseal: for any combination function applied to any partials, an accepted value yields shares of `x`. |
+
+### 11. Labelled CL ↔ EC consistency proof (`TSR/Consistency.lean`; proof in `docs/SIGNING-AND-UNSEAL-PROOFS.md` §C, §D)
+
+| Theorem | Statement |
+|---|---|
+| `consistency_complete` | Honest responses satisfy the class-group verification equations. |
+| `extract_c1`, `extract_c2` | Two accepting transcripts with `e ≠ e'` give `(e − e')·(c₁ − r̂·g) = 0` and `(e − e')·(c₂ − r̂·h − m̂·f) = 0`. |
+| `extract_ec` | On the curve, the extraction is exact: `M = m̂·G`. |
+| `extract_exact` | Under the low-order assumption (as a hypothesis), the extracted `(r̂, m̂)` is an exact witness. The integrality of `r̂` is the strong-root assumption and is stated as a hypothesis. |
 
 ## How the proofs connect to the fast Rust code
 

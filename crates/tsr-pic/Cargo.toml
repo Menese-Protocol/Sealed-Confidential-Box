@@ -15,7 +15,8 @@ tsr-chains = { path = "../tsr-chains" }
 pocket-ic = "13.0"
 candid = "0.10"
 url = "2"
-num-bigint = "0.4"
+num-bigint = { version = "0.4", features = ["rand"] }
+rand = "0.8"
 curve25519-dalek = "4"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

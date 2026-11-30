@@ -21,7 +21,7 @@ The design and its security basis are in [`docs/SPEC.md`](docs/SPEC.md). The for
 | Path | Contents |
 |---|---|
 | `crates/tsr-core` | Dependency-free fixed-width GCD core, and its Lean proofs on the extracted Rust source (`proofs/lean`). |
-| `crates/tsr-cl` | Class groups (NUCOMP/NUDUPL), CL encryption, setup, DKG and resharing, threshold decryption, sealed registers, and the robust engine (optimistic unseal, blame, one-use nonces). |
+| `crates/tsr-cl` | Class groups (NUCOMP/NUDUPL), CL encryption, setup, DKG and resharing, threshold decryption, sealed registers, and the robust engine (optimistic unseal with dealer consistency proofs, blame, bound one-use presignatures, owner-bound import). |
 | `crates/tsr-chains` | Chain programs: Monero CLSAG, Zcash Orchard, ECDSA, encrypted data, each checked with the chain's own reference code. |
 | `crates/tsr-fcmp` | Threshold FCMP++ spend authorization (SA+L), checked with the verifier of the FCMP++ reference implementation. |
 | `crates/tsr-canister` | Coordinator canister: stores registers and checks every node contribution on-chain. |

@@ -48,7 +48,7 @@ fn optimistic_unseal_all_behaviours() {
 
     // 4. a node that answers correctly in round 1 but refuses to prove in round 2 is excluded;
     //    corrupt nodes are blamed; silent honest nodes are never blamed
-    let bh = Behaviour { corrupt: vec![1, 4], no_proof: vec![2, 3], silent: vec![13] };
+    let bh = Behaviour { corrupt: vec![1, 4], no_proof: vec![2, 3], silent: vec![13], ..Default::default() };
     let mut saw_refusal = false;
     for _ in 0..6 {
         let u = robust.unseal_with(&reg, &bh).unwrap();

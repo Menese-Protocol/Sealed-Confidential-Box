@@ -8,9 +8,17 @@
 //!   • signature share     s_i = k_i + c·x_i  — checked as s_i·G == K_i + c·X_i
 //! X_i and K_i are public: Feldman commitments of the dealings (and v·G − M_i for unsealed shares).
 //!
-//! One-use nonces (`NONCE_ONCE`): a `Nonce` is consumed by value (Rust ownership forbids reuse at
-//! compile time) AND its id is recorded in the subnet's used-nonce set (what replicated state would
-//! persist), so a replayed id is refused at run time.
+//! Nonces: a `Presig` (shares of k, public R = k·G and K_i = k_i·G) is dealt in advance and is
+//! public before any message exists. It CANNOT be used to respond. It must first be bound to one
+//! session (`bind`): the caller fixes the session transcript (the message and every other input of
+//! the challenge except the subnet's nonce), then public randomness `beacon` is drawn (on the IC:
+//! the random tape / `raw_rand`, unknown when the transcript was fixed), and the nonce becomes
+//! k' = k + δ, R' = R + δ·G, K'_i = K_i + δ·G with δ = H(beacon ‖ R ‖ transcript) (re-randomized
+//! presignatures, Groth–Shoup, Eurocrypt 2022, §8). This removes the concurrent-session (ROS / BLLOR)
+//! forgery: the adversary can no longer pick its message after seeing the nonce it will be signed
+//! with. Proof: docs/SIGNING-AND-UNSEAL-PROOFS.md §A.
+//! One use: `bind` and `respond` consume by value (compile-time) AND record the id (run-time), so a
+//! presignature is bound once and a nonce answers once; a replayed id is refused.
 //!
 //! Class-group DLEQ (unknown group order): integer Schnorr with statistically hiding responses
 //! z = w + c·sk over ℤ, w ← [0, 2^{|sk| + λ + κ}), challenge c ∈ [0, 2^λ). Soundness in class groups
@@ -26,10 +34,10 @@ fn shuffled(n: u32) -> Vec<u32> {
     v
 }
 use crate::threshold::combine_decrypt;
-use crate::{nucomp, pow, Ctx, Form};
+use crate::{consistency, nucomp, pow, Ctx, Form};
 use num_bigint::{BigUint, RandBigInt};
 use num_traits::Zero;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -98,6 +106,10 @@ pub struct Unsealed<C: Curve> {
     /// Feldman commitments of the mask polynomial (M = mask_coms[0] = m·G); with v these let anyone
     /// recompute X_i = v·G − Σ_k mask_coms[k]·i^k and check v·G − M == X (Lean T4)
     pub mask_coms: Vec<C::P>,
+    /// mask dealers whose contribution failed its consistency proof (round 3) and was dropped
+    pub dealers_blamed: Vec<usize>,
+    /// dealer consistency proofs checked (0 unless a dealing was inconsistent)
+    pub dealer_proofs_checked: u32,
 }
 
 /// Simulated node misbehaviour for one unseal.
@@ -109,15 +121,51 @@ pub struct Behaviour {
     pub silent: Vec<u32>,
     /// refuse to produce a proof when asked in round 2
     pub no_proof: Vec<u32>,
+    /// mask dealers (0..t) whose ciphertext encrypts a value other than their committed one
+    pub bad_dealers: Vec<usize>,
 }
 
-/// A one-use nonce: shares of k, R = k·G, and public K_i = k_i·G.
-pub struct Nonce<C: Curve> { pub id: u64, shares: Vec<BigUint>, pub r: C::P, pub vks: Vec<C::P> }
+/// One mask dealer's contribution; the dealer keeps (m, r) until the unseal completes, so that it can
+/// prove consistency if asked in round 3.
+struct Contribution<C: Curve> { shares: Vec<BigUint>, coms: Vec<C::P>, ct: (Form, Form), m: BigUint, r: BigUint }
+
+/// A presignature: shares of k, public R = k·G and K_i = k_i·G. Public before any message; it can
+/// only be turned into a usable `Nonce` by `bind`.
+pub struct Presig<C: Curve> { pub id: u64, shares: Vec<BigUint>, pub r: C::P, pub vks: Vec<C::P> }
+
+/// A one-use nonce bound to one session transcript: shares of k + δ, R' = R + δ·G, K'_i = K_i + δ·G.
+/// Constructible only by `bind`.
+pub struct Nonce<C: Curve> { pub id: u64, shares: Vec<BigUint>, pub r: C::P, pub vks: Vec<C::P>, pub delta: BigUint }
 
 #[derive(Debug, PartialEq)]
-pub enum RobustError { NonceReused(u64), TooManyFaults }
+pub enum RobustError {
+    NonceReused(u64),
+    PresigReused(u64),
+    TooManyFaults,
+    /// t verified partial decryptions still fail the check: the fault is in the mask DEALING
+    /// (ciphertext inconsistent with its Feldman commitments), not in any node's partial. No node is
+    /// blamed; nothing is accepted.
+    DealingInconsistent,
+}
 
-pub struct Robust<'a, C: Curve> { pub subnet: &'a Subnet<C>, used: RefCell<HashSet<u64>>, next_id: RefCell<u64> }
+/// δ = H("tsr-rerand-v1" ‖ beacon ‖ R ‖ transcript) mod q, from 512 hash bits (wide reduction).
+/// Length-prefixed parts; little-endian integer, so for Ed25519 this equals
+/// `Scalar::from_bytes_mod_order_wide(SHA-512(...))`, which the coordinator canister computes.
+pub fn rerandomizer<C: Curve>(beacon: &[u8], r: &C::P, transcript: &[u8]) -> BigUint {
+    let mut h = Sha512::new();
+    for p in [&b"tsr-rerand-v1"[..], beacon, &C::enc(r), transcript] {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    BigUint::from_bytes_le(&h.finalize()) % C::q()
+}
+
+pub struct Robust<'a, C: Curve> {
+    pub subnet: &'a Subnet<C>,
+    used: RefCell<HashSet<u64>>,
+    bound: RefCell<HashSet<u64>>,
+    next_id: RefCell<u64>,
+}
 
 fn eval_commit<C: Curve>(coms: &[C::P], i: u32) -> C::P {
     let mut acc = C::identity();
@@ -131,27 +179,40 @@ fn eval_commit<C: Curve>(coms: &[C::P], i: u32) -> C::P {
 
 impl<'a, C: Curve> Robust<'a, C> {
     pub fn new(subnet: &'a Subnet<C>) -> Self {
-        Robust { subnet, used: RefCell::new(HashSet::new()), next_id: RefCell::new(1) }
+        Robust { subnet, used: RefCell::new(HashSet::new()), bound: RefCell::new(HashSet::new()), next_id: RefCell::new(1) }
     }
 
-    /// t dealers, each with Feldman commitments; returns (shares, Σ commitments, public value, Enc_W).
-    fn deal_feldman(&self) -> (Vec<BigUint>, Vec<C::P>, C::P, (Form, Form)) {
+    /// t mask dealers, each with a Feldman-committed Shamir sharing of m_d mod q and Enc_W(m_d).
+    /// A dealer listed in `bad` encrypts m_d + 1 instead of its committed m_d (a corrupt dealing).
+    fn deal_contributions(&self, bad: &[usize]) -> Vec<Contribution<C>> {
         let s = self.subnet;
         let q = C::q();
         let mut rng = rand::thread_rng();
+        (0..s.t as usize).map(|d| {
+            let m = rng.gen_biguint_below(&q);
+            let (shares, cf) = shamir_q_coefs(&m, s.n, s.t, &q);
+            let coms: Vec<C::P> = cf.iter().map(|a| C::g_mul(a)).collect();
+            let r = rng.gen_biguint(s.setup.r_bits);
+            let enc_m = if bad.contains(&d) { (&m + 1u32) % &q } else { m.clone() };
+            Contribution { ct: s.pk.encrypt(&enc_m, &r), shares, coms, m, r }
+        }).collect()
+    }
+
+    /// Sum of the contributions in `set`: (node shares, commitments, M, Enc_W(m)).
+    fn aggregate(&self, cs: &[Contribution<C>], set: &[usize]) -> (Vec<BigUint>, Vec<C::P>, C::P, (Form, Form)) {
+        let s = self.subnet;
+        let q = C::q();
         let mut shares = vec![BigUint::zero(); s.n as usize];
         let mut coms = vec![C::identity(); s.t as usize];
         let mut ct: Option<(Form, Form)> = None;
-        for _ in 0..s.t {
-            let v = rng.gen_biguint_below(&q);
-            let (sh, cf) = shamir_q_coefs(&v, s.n, s.t, &q);
-            for (i, x) in sh.into_iter().enumerate() { shares[i] = (&shares[i] + x) % &q; }
-            for (k, a) in cf.iter().enumerate() { coms[k] = C::add(&coms[k], &C::g_mul(a)); }
-            let c = s.pk.encrypt(&v, &rng.gen_biguint(s.setup.r_bits));
-            ct = Some(match ct { None => c, Some(a) => s.pk.add(&a, &c) });
+        for &d in set {
+            let c = &cs[d];
+            for (i, x) in c.shares.iter().enumerate() { shares[i] = (&shares[i] + x) % &q; }
+            for (k, a) in c.coms.iter().enumerate() { coms[k] = C::add(&coms[k], a); }
+            ct = Some(match ct { None => c.ct.clone(), Some(a) => s.pk.add(&a, &c.ct) });
         }
-        let pubv = coms[0].clone();
-        (shares, coms, pubv, ct.unwrap())
+        let m_pub = coms[0].clone();
+        (shares, coms, m_pub, ct.expect("at least one contribution"))
     }
 
     /// Unseal; `faulty` nodes publish corrupted partial decryptions (see `unseal_with`).
@@ -164,86 +225,108 @@ impl<'a, C: Curve> Robust<'a, C> {
     ///
     /// Round 1 (happy path, no proofs): the first t responders publish bare partials D_i = c1^{sk_i}.
     /// They are combined and the result is checked against the register's public point:
-    /// v·G − M == X. That check is exact: any partial that changes the decrypted value makes it fail
-    /// (a wrong D_i shifts v by λ_i·δ ≠ 0 mod q, or leaves the kernel ⟨f⟩ so decoding fails), and a
-    /// wrong D_i that does NOT change v is harmless (v and every derived share are then correct).
+    /// v·G − M == X. Any accepted v gives shares of x, however the partials were produced (Lean
+    /// `optimistic_accept_sound`); a failed combination reveals nothing (docs §B).
     ///
     /// Round 2 (only if round 1 fails): the round-1 contributors must prove their partials
     /// (class-group DLEQ against VK_i). A failing or missing proof gets the node blamed and excluded;
     /// further nodes join with proved partials until t are verified; the result is checked again.
     /// Silent nodes are skipped (not blamed: silence is indistinguishable from network delay).
+    ///
+    /// Round 3 (only if t VERIFIED partials still fail): the fault is in the mask dealing. Every mask
+    /// dealer proves, under this unseal's label, that its ciphertext encrypts the discrete log of its
+    /// committed point (`consistency`). Dealers that fail are blamed and their contributions dropped
+    /// (at least one honest dealer remains, so the mask stays uniform); rounds 1–2 run again on the
+    /// re-formed ciphertext.
     pub fn unseal_with(&self, reg: &Register<C>, bh: &Behaviour) -> Result<Unsealed<C>, RobustError> {
         let s = self.subnet;
         let q = C::q();
-        let (m_sh, m_coms, m_pub, m_ct) = self.deal_feldman();
-        let ct = s.pk.add(&reg.ct, &m_ct);
+        let label = { let mut n = self.next_id.borrow_mut(); *n += 1; format!("tsr-unseal-mask/{}", *n).into_bytes() };
+        let contribs = self.deal_contributions(&bh.bad_dealers);
+        let mut dealers: Vec<usize> = (0..contribs.len()).collect();
         let sk = crate::dkg::shares_as_uint(&s.key);
-        let (mut proofs_made, mut proofs_checked) = (0u32, 0u32);
-        // what node i publishes as its partial (honest: c1^{sk_i}; corrupt: shifted by g)
-        let publish = |i: u32| -> Form {
-            let d = pow(&s.ctx, &ct.0, &sk[(i - 1) as usize]);
-            if bh.corrupt.contains(&i) { nucomp(&s.ctx, &d, &s.setup.g) } else { d }
-        };
-        // node i's proof for its published partial (an honest node proves c1^{sk_i}; a corrupt node
-        // cannot prove a wrong partial; a `no_proof` node refuses)
-        let prove = |i: u32, published: &Form| -> Option<CgDleq> {
-            if bh.no_proof.contains(&i) { return None; }
-            let ski = &sk[(i - 1) as usize];
-            Some(cg_dleq_prove(&s.ctx, &s.setup.g, &ct.0, ski, &s.key.vk(&s.ctx, i), published))
-        };
-        let check = |set: &[(u32, Form)]| -> Option<BigUint> {
-            let mut v: Vec<(u32, Form)> = set.to_vec();
-            v.sort_by_key(|(i, _)| *i);
-            let ids: Vec<u32> = v.iter().map(|(i, _)| *i).collect();
-            let ps: Vec<Form> = v.into_iter().map(|(_, d)| d).collect();
-            let val = combine_decrypt(&s.ctx, &q, &s.setup.delta_k, &ct.1, &ids, &ps, s.n, &s.key.scale)?;
-            (C::add(&C::g_mul(&val), &C::neg(&m_pub)) == reg.x_pub).then_some(val)
-        };
-
-        let mut order: Vec<u32> = shuffled(s.n);
-        order.retain(|i| !bh.silent.contains(i));
-        // ---- round 1: bare partials from the first t responders ----
-        let mut round1: Vec<(u32, Form)> = Vec::new();
-        while round1.len() < s.t as usize {
-            let i = order.pop().ok_or(RobustError::TooManyFaults)?;
-            round1.push((i, publish(i)));
-        }
+        let (mut proofs_made, mut proofs_checked, mut dealer_proofs) = (0u32, 0u32, 0u32);
         let mut blamed: Vec<u32> = Vec::new();
-        let (v, optimistic) = match check(&round1) {
-            Some(v) => (v, true),
-            None => {
-                // ---- round 2: proofs from the round-1 contributors, then proved partials from others ----
-                let mut verified: Vec<(u32, Form)> = Vec::new();
-                for (i, d) in round1 {
-                    let pf = prove(i, &d);
-                    if pf.is_some() { proofs_made += 1; }
-                    let ok = pf.map_or(false, |pf| {
-                        proofs_checked += 1;
-                        cg_dleq_verify(&s.ctx, &s.setup.g, &ct.0, &s.key.vk(&s.ctx, i), &d, &pf)
-                    });
-                    if ok { verified.push((i, d)); } else { blamed.push(i); }
-                }
-                while verified.len() < s.t as usize {
-                    let i = order.pop().ok_or(RobustError::TooManyFaults)?;
-                    let d = publish(i);
-                    let pf = prove(i, &d);
-                    if pf.is_some() { proofs_made += 1; }
-                    let ok = pf.map_or(false, |pf| {
-                        proofs_checked += 1;
-                        cg_dleq_verify(&s.ctx, &s.setup.g, &ct.0, &s.key.vk(&s.ctx, i), &d, &pf)
-                    });
-                    if ok { verified.push((i, d)); } else { blamed.push(i); }
-                }
-                // t verified partials: by DLEQ soundness each equals c1^{sk_i}, so this cannot fail
-                let v = check(&verified).expect("t DLEQ-verified partials must decrypt correctly");
-                (v, false)
+        let mut dealers_blamed: Vec<usize> = Vec::new();
+        let mut first = true;
+        loop {
+            let (m_sh, m_coms, m_pub, m_ct) = self.aggregate(&contribs, &dealers);
+            let ct = s.pk.add(&reg.ct, &m_ct);
+            // what node i publishes as its partial (honest: c1^{sk_i}; corrupt: shifted by g)
+            let publish = |i: u32| -> Form {
+                let d = pow(&s.ctx, &ct.0, &sk[(i - 1) as usize]);
+                if bh.corrupt.contains(&i) { nucomp(&s.ctx, &d, &s.setup.g) } else { d }
+            };
+            // node i's proof for its published partial (an honest node proves c1^{sk_i}; a corrupt node
+            // cannot prove a wrong partial; a `no_proof` node refuses)
+            let prove = |i: u32, published: &Form| -> Option<CgDleq> {
+                if bh.no_proof.contains(&i) { return None; }
+                let ski = &sk[(i - 1) as usize];
+                Some(cg_dleq_prove(&s.ctx, &s.setup.g, &ct.0, ski, &s.key.vk(&s.ctx, i), published))
+            };
+            let check = |set: &[(u32, Form)]| -> Option<BigUint> {
+                let mut v: Vec<(u32, Form)> = set.to_vec();
+                v.sort_by_key(|(i, _)| *i);
+                let ids: Vec<u32> = v.iter().map(|(i, _)| *i).collect();
+                let ps: Vec<Form> = v.into_iter().map(|(_, d)| d).collect();
+                let val = combine_decrypt(&s.ctx, &q, &s.setup.delta_k, &ct.1, &ids, &ps, s.n, &s.key.scale)?;
+                (C::add(&C::g_mul(&val), &C::neg(&m_pub)) == reg.x_pub).then_some(val)
+            };
+
+            let mut order: Vec<u32> = shuffled(s.n);
+            order.retain(|i| !bh.silent.contains(i) && !blamed.contains(i));
+            // ---- round 1: bare partials from the first t responders ----
+            let mut round1: Vec<(u32, Form)> = Vec::new();
+            while round1.len() < s.t as usize {
+                let i = order.pop().ok_or(RobustError::TooManyFaults)?;
+                round1.push((i, publish(i)));
             }
-        };
-        let shares: Vec<BigUint> = m_sh.iter().map(|mi| (&v + &q - mi) % &q).collect();
-        let vg = C::g_mul(&v);
-        let vks: Vec<C::P> = (1..=s.n).map(|i| C::add(&vg, &C::neg(&eval_commit::<C>(&m_coms, i)))).collect();
-        blamed.sort();
-        Ok(Unsealed { shares, vks, blamed, optimistic, proofs_made, proofs_checked, v, mask_coms: m_coms })
+            let outcome = match check(&round1) {
+                Some(v) => Some((v, first)),
+                None => {
+                    // ---- round 2: proofs from the round-1 contributors, then proved partials from others ----
+                    let mut verified: Vec<(u32, Form)> = Vec::new();
+                    let mut pending = round1;
+                    loop {
+                        for (i, d) in pending.drain(..) {
+                            let pf = prove(i, &d);
+                            if pf.is_some() { proofs_made += 1; }
+                            let ok = pf.map_or(false, |pf| {
+                                proofs_checked += 1;
+                                cg_dleq_verify(&s.ctx, &s.setup.g, &ct.0, &s.key.vk(&s.ctx, i), &d, &pf)
+                            });
+                            if ok { verified.push((i, d)); } else { blamed.push(i); }
+                        }
+                        if verified.len() >= s.t as usize { break; }
+                        let i = order.pop().ok_or(RobustError::TooManyFaults)?;
+                        pending.push((i, publish(i)));
+                    }
+                    // t verified partials: by DLEQ soundness each equals c1^{sk_i}
+                    check(&verified).map(|v| (v, false))
+                }
+            };
+            if let Some((v, optimistic)) = outcome {
+                let shares: Vec<BigUint> = m_sh.iter().map(|mi| (&v + &q - mi) % &q).collect();
+                let vg = C::g_mul(&v);
+                let vks: Vec<C::P> = (1..=s.n).map(|i| C::add(&vg, &C::neg(&eval_commit::<C>(&m_coms, i)))).collect();
+                blamed.sort();
+                dealers_blamed.sort();
+                return Ok(Unsealed { shares, vks, blamed, optimistic, proofs_made, proofs_checked, v, mask_coms: m_coms,
+                                     dealers_blamed, dealer_proofs_checked: dealer_proofs });
+            }
+            // ---- round 3: the dealing is inconsistent; every remaining dealer proves its contribution ----
+            let before = dealers.len();
+            dealers.retain(|&d| {
+                let c = &contribs[d];
+                let pf = consistency::prove::<C>(&s.pk, s.setup.r_bits, &label, &c.ct, &c.coms[0], &c.m, &c.r);
+                dealer_proofs += 1;
+                let ok = consistency::verify::<C>(&s.pk, s.setup.r_bits, &label, &c.ct, &c.coms[0], &pf);
+                if !ok { dealers_blamed.push(d); }
+                ok
+            });
+            if dealers.len() == before || dealers.is_empty() { return Err(RobustError::DealingInconsistent); }
+            first = false;
+        }
     }
 
     /// x·P with every node's x_i·P DLEQ-proved; `faulty` nodes send wrong points and are blamed.
@@ -287,7 +370,8 @@ impl<'a, C: Curve> Robust<'a, C> {
         Ok((res, blamed))
     }
 
-    pub fn deal_nonce(&self) -> Nonce<C> {
+    /// Deal a presignature (public R and K_i; usable only after `bind`).
+    pub fn deal_presig(&self) -> Presig<C> {
         let s = self.subnet;
         let q = C::q();
         let k = rand::thread_rng().gen_biguint_below(&q);
@@ -295,7 +379,20 @@ impl<'a, C: Curve> Robust<'a, C> {
         let coms: Vec<C::P> = coefs.iter().map(|a| C::g_mul(a)).collect();
         let vks = (1..=s.n).map(|i| eval_commit::<C>(&coms, i)).collect();
         let id = { let mut n = self.next_id.borrow_mut(); *n += 1; *n };
-        Nonce { id, shares, r: coms[0].clone(), vks }
+        Presig { id, shares, r: coms[0].clone(), vks }
+    }
+
+    /// Bind a presignature to ONE session. `transcript` must already contain the message and every
+    /// other input of the challenge except the subnet's nonce (e.g. a co-signer's nonce point);
+    /// `beacon` is public randomness drawn AFTER the transcript was fixed. Consumes the presignature.
+    pub fn bind(&self, p: Presig<C>, transcript: &[u8], beacon: &[u8]) -> Result<Nonce<C>, RobustError> {
+        if !self.bound.borrow_mut().insert(p.id) { return Err(RobustError::PresigReused(p.id)); }
+        let q = C::q();
+        let delta = rerandomizer::<C>(beacon, &p.r, transcript);
+        let dg = C::g_mul(&delta);
+        let shares = p.shares.iter().map(|k| (k + &delta) % &q).collect();
+        let vks = p.vks.iter().map(|k| C::add(k, &dg)).collect();
+        Ok(Nonce { id: p.id, shares, r: C::add(&p.r, &dg), vks, delta })
     }
 
     /// Signature response Σλ_i (k_i + c·x_i) with every share checked (s_i·G == K_i + c·X_i).

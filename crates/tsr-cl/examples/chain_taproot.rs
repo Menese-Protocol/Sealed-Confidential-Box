@@ -58,12 +58,17 @@ fn main() {
         let user_part = sq(&((sp(&x_u) + &tweak) % &q));
         // unseal the register and sign
         let x_sh = subnet.unseal(&reg);
-        let (k_sh, k_pub) = subnet.deal_nonce();
+        let presig = subnet.deal_presig(); // dealt in advance; R0 public
+        // the user fixes its nonce point and the message BEFORE the beacon is drawn
         let k_u = rand::thread_rng().gen_biguint_below(&q);
-        let r = Secp::add(&Secp::g_mul(&k_u), &k_pub);
+        let r_u = Secp::g_mul(&k_u);
+        let msg = Sha256::digest(format!("tsr taproot spend #{round}").as_bytes());
+        let transcript = [Secp::enc(&r_u), xonly(&qk_even).to_vec(), msg.to_vec()].concat();
+        let bound = subnet.bind(presig, &transcript, &draw_beacon());
+        let (k_sh, k_pub) = (bound.shares, bound.r);
+        let r = Secp::add(&r_u, &k_pub);
         let s_r = odd_y(&r);
         let sr = |v: &BigUint| if s_r { negq(v) } else { v.clone() };
-        let msg = Sha256::digest(format!("tsr taproot spend #{round}").as_bytes());
         let e = tagged("BIP0340/challenge", &[&xonly(&r), &xonly(&qk_even), &msg]);
         let s_user = (sr(&k_u) + &e * &user_part) % &q;
         let per_node: Vec<BigUint> = (0..subnet.n as usize)

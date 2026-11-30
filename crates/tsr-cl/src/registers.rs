@@ -5,7 +5,8 @@
 //! Operations, mirroring the TSR API:
 //!   seal()                 -> Register (Enc_W(x), X = x·G); no node keeps a share
 //!   unseal(&reg)           -> per-node Shamir shares of x mod q (checked: v·G − M == X)
-//!   deal_nonce()           -> per-node shares of a fresh k, and R = k·G  (presignature)
+//!   deal_presig() / bind() -> presignature (shares of k, R = k·G), bound to one transcript:
+//!                             shares of k + δ and R + δ·G, δ from a beacon drawn after the transcript
 //!   open_point(shares, P)  -> x·P for any point P, from any t nodes' x_i·P  (key images,
 //!                             DH values); in production each x_i·P carries a DLEQ proof
 //!   combine(values)        -> Σ λ_i v_i mod q  (signature responses)
@@ -34,10 +35,12 @@ pub trait Curve {
     fn enc(p: &Self::P) -> Vec<u8>;
 }
 
-#[derive(Clone)]
 pub struct Register<C: Curve> {
     pub ct: (Form, Form),
     pub x_pub: C::P,
+}
+impl<C: Curve> Clone for Register<C> {
+    fn clone(&self) -> Self { Register { ct: self.ct.clone(), x_pub: self.x_pub.clone() } }
 }
 
 pub struct Subnet<C: Curve> {
@@ -104,6 +107,16 @@ pub fn random_set(n: u32, t: u32) -> Vec<u32> {
     s
 }
 
+/// Public randomness for binding a presignature, drawn after the session transcript is fixed. In
+/// this in-process simulation: 32 fresh random bytes. On the IC: the subnet's random tape
+/// (`raw_rand`), threshold-BLS based, unpredictable to fewer than the beacon threshold of nodes.
+pub fn draw_beacon() -> [u8; 32] { use rand::RngCore; let mut b = [0u8; 32]; rand::thread_rng().fill_bytes(&mut b); b }
+
+/// A presignature of the plain (non-robust) engine: shares private, R public.
+pub struct PlainPresig<C: Curve> { shares: Vec<BigUint>, pub r: C::P }
+/// A presignature bound to one session transcript: shares of k + δ and R' = R + δ·G.
+pub struct BoundNonce<C: Curve> { pub shares: Vec<BigUint>, pub r: C::P, pub delta: BigUint }
+
 impl<C: Curve> Subnet<C> {
     /// Subnet bootstrap: CL setup over the chain's group order + ICP-style masked DKG for W.
     pub fn new(n: u32, domain: &[u8]) -> Self {
@@ -139,6 +152,28 @@ impl<C: Curve> Subnet<C> {
         (shares, pubp, ct.unwrap())
     }
 
+    /// The label an imported register's proof is bound to: the owner's identity (on the IC, the owning
+    /// canister's principal, plus any register name the owner chooses).
+    pub fn import_label(owner: &[u8]) -> Vec<u8> { [b"tsr-import-v1/".to_vec(), owner.to_vec()].concat() }
+
+    /// Owner's device: encrypt an EXISTING secret x to the subnet's wrapping key, with a proof bound
+    /// to `owner` that the ciphertext encrypts the discrete log of X = x·G. Only ciphertext, X and the
+    /// proof leave the device.
+    pub fn import_request(&self, x: &BigUint, owner: &[u8]) -> (Register<C>, crate::consistency::ConsistencyProof<C>) {
+        let r = rand::thread_rng().gen_biguint(self.setup.r_bits);
+        let ct = self.pk.encrypt(x, &r);
+        let x_pub = C::g_mul(x);
+        let pf = crate::consistency::prove::<C>(&self.pk, self.setup.r_bits, &Self::import_label(owner), &ct, &x_pub, x, &r);
+        (Register { ct, x_pub }, pf)
+    }
+
+    /// Subnet: accept an imported register for `owner` only if its proof verifies under that owner's
+    /// label. A ciphertext copied from another owner (with or without its proof) is refused: the proof
+    /// does not verify under a different label, and making a new one requires knowing x.
+    pub fn accept_import(&self, reg: Register<C>, owner: &[u8], pf: &crate::consistency::ConsistencyProof<C>) -> Option<Register<C>> {
+        crate::consistency::verify::<C>(&self.pk, self.setup.r_bits, &Self::import_label(owner), &reg.ct, &reg.x_pub, pf).then_some(reg)
+    }
+
     /// Seal: a fresh register; node shares are discarded.
     pub fn seal(&self) -> Register<C> {
         let (_shares, x_pub, ct) = self.deal_sum();
@@ -159,11 +194,25 @@ impl<C: Curve> Subnet<C> {
         m_shares.iter().map(|mi| (&v + &q - mi) % &q).collect()
     }
 
-    /// Presignature-style nonce: per-node shares of k and R = k·G.
-    pub fn deal_nonce(&self) -> (Vec<BigUint>, C::P) {
+    /// Presignature: per-node shares of k and public R = k·G. Usable only through `bind`.
+    pub fn deal_presig(&self) -> PlainPresig<C> {
         let q = self.q().clone();
         let k = rand::thread_rng().gen_biguint_below(&q);
-        (shamir_q(&k, self.n, self.t, &q), C::g_mul(&k))
+        PlainPresig { shares: shamir_q(&k, self.n, self.t, &q), r: C::g_mul(&k) }
+    }
+
+    /// k·P for a presignature on any base P (e.g. Monero's Hp(P) at receive time); does not consume
+    /// it. After `bind`, (k + δ)·P = k·P + δ·P is public.
+    pub fn presig_point(&self, p: &PlainPresig<C>, base: &C::P) -> C::P { self.open_point(&p.shares, base) }
+
+    /// Bind a presignature to one session: `transcript` holds the message and every other challenge
+    /// input except the subnet's nonce; `beacon` is public randomness drawn after the transcript was
+    /// fixed. Returns shares of k + δ and R' = R + δ·G (same δ as `robust::rerandomizer`).
+    pub fn bind(&self, p: PlainPresig<C>, transcript: &[u8], beacon: &[u8]) -> BoundNonce<C> {
+        let q = self.q().clone();
+        let delta = crate::robust::rerandomizer::<C>(beacon, &p.r, transcript);
+        let shares = p.shares.iter().map(|k| (k + &delta) % &q).collect();
+        BoundNonce { r: C::add(&p.r, &C::g_mul(&delta)), shares, delta }
     }
 
     /// x·P from a t-node set's x_i·P (DLEQ-proved per node in production).
@@ -193,8 +242,10 @@ impl<C: Curve> Subnet<C> {
         set.iter().fold(BigUint::zero(), |acc, &i| (acc + lagrange_q(i, &set, q) * &per_node[(i - 1) as usize]) % q)
     }
 
-    /// Fresh random shared value (degree t-1) with its public point.
+    /// Fresh random shared value (degree t-1) with its public point (not a signing nonce).
     pub fn deal_random(&self) -> (Vec<BigUint>, C::P) {
-        self.deal_nonce()
+        let q = self.q().clone();
+        let k = rand::thread_rng().gen_biguint_below(&q);
+        (shamir_q(&k, self.n, self.t, &q), C::g_mul(&k))
     }
 }

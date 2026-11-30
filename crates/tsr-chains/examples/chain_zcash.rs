@@ -61,10 +61,15 @@ fn main() {
         // per-spend public randomizer α: rk = ak + α·B, rsk = ask + α (user adds α to its part)
         let alpha = pallas::Scalar::from_uniform_bytes(&{ let mut w = [0u8; 64]; rand::thread_rng().fill(&mut w[..]); w });
         let rk = ak + b * alpha;
+        let presig = subnet.deal_presig(); // dealt in advance; R0 public
+        // the user fixes its nonce point, rk and the sighash BEFORE the beacon is drawn
         let r_u = rand::thread_rng().gen_biguint_below(&q);
-        let (k_sh, k_pub) = subnet.deal_nonce();
-        let r_pt = b * ps(&r_u) + k_pub;
+        let ru_pt = b * ps(&r_u);
         let msg: [u8; 32] = rand::thread_rng().gen(); // the transaction's sighash
+        let transcript = [ru_pt.to_bytes().to_vec(), rk.to_bytes().to_vec(), msg.to_vec()].concat();
+        let bound = subnet.bind(presig, &transcript, &draw_beacon());
+        let (k_sh, k_pub) = (bound.shares, bound.r);
+        let r_pt = ru_pt + k_pub;
         let c = hstar(&[&r_pt.to_bytes(), &rk.to_bytes(), &msg]);
         let cb = pb(&c);
         // S = (r_u + c·(x_u + α)) + Σ λ_i (k_i + c·x_i)

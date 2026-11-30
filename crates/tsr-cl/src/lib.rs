@@ -15,6 +15,7 @@ pub mod fixed;
 pub mod lehmer;
 pub mod registers;
 pub mod robust;
+pub mod consistency;
 pub mod setup;
 pub mod threshold;
 

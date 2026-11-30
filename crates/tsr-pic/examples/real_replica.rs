@@ -12,6 +12,8 @@ use tsr_cl::robust::Robust;
 
 #[derive(CandidType, Deserialize, Debug)]
 struct SignResult { signature: Vec<u8>, public_key: Vec<u8>, blamed: Vec<u32>, shares_checked: u32 }
+#[derive(CandidType, Deserialize, Debug)]
+struct SignSession { id: u64, beacon: Vec<u8>, delta: Vec<u8>, r: Vec<u8>, c: Vec<u8> }
 #[derive(CandidType)]
 struct CreateArgs { settings: Option<()>, amount: Option<candid::Nat>, specified_id: Option<Principal>, sender_canister_version: Option<u64> }
 #[derive(CandidType, Deserialize)]
@@ -66,22 +68,37 @@ async fn main() {
 
     let reg = subnet.seal();
     let x_pub = reg.x_pub.compress().to_bytes().to_vec();
-    let rid = decode_one::<Result<u64, String>>(&upd!(nodes[0], "seal", encode_args((enc_ct(&reg.ct), x_pub.clone())).unwrap())).unwrap().unwrap();
-    let outsider = decode_one::<Result<u64, String>>(&upd!(ctl, "seal", encode_args((enc_ct(&reg.ct), x_pub.clone())).unwrap())).unwrap();
+    // the controller identity acts as the register's OWNER
+    let rid = decode_one::<u64>(&upd!(ctl, "request_seal", encode_args(()).unwrap())).unwrap();
+    let outsider = decode_one::<Result<Option<u64>, String>>(&upd!(ctl, "seal", encode_args((rid, enc_ct(&reg.ct), x_pub.clone())).unwrap())).unwrap();
     assert!(outsider.is_err());
-    println!("[seal] register {rid} in canister state; non-node caller REFUSED");
-
-    let u = robust.unseal(&reg, &[3, 7]).unwrap();
-    let coms: Vec<Vec<u8>> = u.mask_coms.iter().map(|p| p.compress().to_bytes().to_vec()).collect();
-    let bad = decode_one::<Result<u64, String>>(&upd!(nodes[1], "submit_unseal", encode_args((rid, le32(&((&u.v + 1u32) % tsr_chains::ell())), coms.clone())).unwrap())).unwrap();
-    assert!(bad.unwrap_err().contains("integrity check failed"));
-    let uid = decode_one::<Result<u64, String>>(&upd!(nodes[1], "submit_unseal", encode_args((rid, le32(&u.v), coms)).unwrap())).unwrap().unwrap();
-    println!("[unseal] canister: wrong v REJECTED by v·G − M == X; correct v accepted (blamed off-chain {:?})", u.blamed);
+    let mut active = None;
+    for k in 0..subnet.t as usize {
+        active = decode_one::<Result<Option<u64>, String>>(&upd!(nodes[k], "seal", encode_args((rid, enc_ct(&reg.ct), x_pub.clone())).unwrap())).unwrap().unwrap();
+    }
+    assert_eq!(active, Some(rid));
+    println!("[seal] register {rid} for the owner active after t matching node posts; non-node caller REFUSED");
 
     let msg = b"TSR on a real DFINITY replica process".to_vec();
-    let nonce = robust.deal_nonce();
-    let kv: Vec<Vec<u8>> = nonce.vks.iter().map(|p| p.compress().to_bytes().to_vec()).collect();
-    let (sid, c) = decode_one::<Result<(u64, Vec<u8>), String>>(&upd!(nodes[2], "start_sign", encode_args((uid, nonce.r.compress().to_bytes().to_vec(), kv, msg.clone())).unwrap())).unwrap().unwrap();
+    let req = decode_one::<Result<u64, String>>(&upd!(ctl, "request_sign", encode_args((rid, msg.clone())).unwrap())).unwrap().unwrap();
+    let not_owner = decode_one::<Result<u64, String>>(&upd!(nodes[0], "request_sign", encode_args((rid, msg.clone())).unwrap())).unwrap();
+    assert!(not_owner.is_err(), "only the owner may request a signature");
+    let u = robust.unseal(&reg, &[3, 7]).unwrap();
+    let coms: Vec<Vec<u8>> = u.mask_coms.iter().map(|p| p.compress().to_bytes().to_vec()).collect();
+    let bad = decode_one::<Result<u64, String>>(&upd!(nodes[1], "submit_unseal", encode_args((req, le32(&((&u.v + 1u32) % tsr_chains::ell())), coms.clone())).unwrap())).unwrap();
+    assert!(bad.unwrap_err().contains("integrity check failed"));
+    let _uid = decode_one::<Result<u64, String>>(&upd!(nodes[1], "submit_unseal", encode_args((req, le32(&u.v), coms)).unwrap())).unwrap().unwrap();
+    println!("[unseal] canister: wrong v REJECTED by v·G − M == X; correct v accepted (blamed off-chain {:?})", u.blamed);
+
+    let presig = robust.deal_presig();
+    let kv: Vec<Vec<u8>> = presig.vks.iter().map(|p| p.compress().to_bytes().to_vec()).collect();
+    let ss = decode_one::<Result<SignSession, String>>(&upd!(nodes[2], "start_sign", encode_args((req, presig.r.compress().to_bytes().to_vec(), kv)).unwrap())).unwrap().unwrap();
+    let (sid, c) = (ss.id, ss.c.clone());
+    let a_bytes = reg.x_pub.compress().to_bytes().to_vec();
+    let nonce = robust.bind(presig, &[a_bytes, sid.to_le_bytes().to_vec(), msg.clone()].concat(), &ss.beacon).unwrap();
+    assert_eq!(le32(&nonce.delta), ss.delta, "nodes and canister must derive the same δ");
+    assert_eq!(nonce.r.compress().to_bytes().to_vec(), ss.r);
+    println!("[sign] raw_rand beacon drawn after the transcript; δ and R' = R0 + δ·G agree between canister and nodes");
     let shares: Vec<(u32, Vec<u8>)> = robust.respond_shares(nonce, &BigUint::from_bytes_le(&c), &u, &[4, 9]).unwrap().into_iter().map(|(i, s)| (i, le32(&s))).collect();
     let res = decode_one::<Result<SignResult, String>>(&upd!(nodes[3], "submit_shares", encode_args((sid, shares.clone())).unwrap())).unwrap().unwrap();
     assert_eq!(res.blamed, vec![4, 9]);

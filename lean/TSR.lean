@@ -8,3 +8,5 @@ import TSR.SameClass
 import TSR.Lehmer
 import TSR.Hiding
 import TSR.CertCheck
+import TSR.Signing
+import TSR.Consistency

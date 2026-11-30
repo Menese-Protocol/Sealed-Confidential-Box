@@ -3151,6 +3151,7 @@ dependencies = [
  "ic-agent",
  "num-bigint",
  "pocket-ic",
+ "rand 0.8.8",
  "serde",
  "sha2 0.10.9",
  "tokio",

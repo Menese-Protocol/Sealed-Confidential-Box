@@ -30,13 +30,17 @@ fn main() {
         assert!(bl.iter().all(|b| faulty.contains(b)));
         blamed_open.extend(bl);
         // ---- 2-of-2 Ed25519 signature: every subnet share verified, nonce used once ----
-        let nonce = robust.deal_nonce();
-        let nonce_id = nonce.id;
+        let presig = robust.deal_presig(); // public R0, dealt in advance
         let a_pub = sc(&x_u) * G + reg.x_pub;
+        // user fixes its nonce point and the message, THEN the beacon is drawn and the presig bound
         let k_u = rand::thread_rng().gen_biguint_below(&q);
+        let msg = format!("robust #{round}");
+        let transcript = [(sc(&k_u) * G).compress().to_bytes().to_vec(), a_pub.compress().to_bytes().to_vec(), msg.clone().into_bytes()].concat();
+        let nonce = robust.bind(presig, &transcript, &draw_beacon()).unwrap(); // `presig` is MOVED here
+        let nonce_id = nonce.id;
         let r = sc(&k_u) * G + nonce.r;
         let mut h = Sha512::new();
-        h.update(r.compress().as_bytes()); h.update(a_pub.compress().as_bytes()); h.update(format!("robust #{round}").as_bytes());
+        h.update(r.compress().as_bytes()); h.update(a_pub.compress().as_bytes()); h.update(msg.as_bytes());
         let c = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
         let (s_sub, bl) = robust.respond(nonce, &big(&c), &u, &faulty).unwrap(); // `nonce` is MOVED here
         assert!(bl.iter().all(|b| faulty.contains(b)));

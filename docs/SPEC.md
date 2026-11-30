@@ -25,17 +25,20 @@ Notation:
 | Setup | Deterministic generator, and exponent bound `\|Δ_K\|^{1/2}·ln\|Δ_K\|/π·2^40` (963 bits for the Ed25519 group order). Generators are cross-checked against PARI/GP. | `crates/tsr-cl/src/setup.rs` |
 | Key generation | Masked (Pedersen-style) DKG over the class group, with a hash-to-class-group second generator `g₂`. Withholding dealers are reconstructed. Integer Shamir sharing of `S·sk`. | `dkg.rs::run_dkg_pedersen` |
 | Seal | `t` dealers each encrypt a random contribution under `h = g^{sk_W}`. The register is the homomorphic sum, and `X` is the sum of the Feldman points. | `registers.rs::seal` |
-| Unseal | A fresh mask `m` is dealt (Feldman-committed Shamir sharing mod `q`, plus `Enc_W(m)`). Partial decryptions `D_i = c₁^{sk_i}` give `v = x + m`, and the node shares are `v − m_i`. **Optimistic:** `t` bare partials are combined and the result is accepted iff `v·G − M = X`. Only on failure are class-group DLEQ proofs collected, the faulty nodes blamed, and the partials recombined. | `robust.rs::unseal_with` |
-| Use | `open_point` gives `x·P` (Chaum–Pedersen per node). `deal_nonce` / `nonce_point` give `k·P` on any base. `respond` gives `s_i = k_i + c·x_i`, checked by `s_i·G = K_i + c·X_i`. Nonces are one-use (ownership plus an id set). | `robust.rs` |
+| Import | An existing secret `x` is encrypted on the owner's device under `h`, with a consistency proof (the ciphertext encrypts the discrete log of `X = x·G`) bound to the label `tsr-import-v1/‖owner`. The subnet accepts it only if the proof verifies under the label of the principal that imported it. Only the ciphertext, `X` and the proof leave the device. | `registers.rs::{import_request, accept_import}`, `consistency.rs` |
+| Unseal | A fresh mask `m` is dealt (Feldman-committed Shamir sharing mod `q`, plus `Enc_W(m)`). Partial decryptions `D_i = c₁^{sk_i}` give `v = x + m`, and the node shares are `v − m_i`. **Optimistic:** `t` bare partials are combined and the result is accepted iff `v·G − M = X`. Only on failure are class-group DLEQ proofs collected, the faulty nodes blamed, and the partials recombined. If `t` verified partials still fail, each mask dealer proves under the unseal's label that its ciphertext encrypts the discrete log of its committed point; dealers that fail are dropped and the unseal runs again on the remaining contributions. | `robust.rs::unseal_with`, `consistency.rs` |
+| Use | `open_point` gives `x·P` (Chaum–Pedersen per node). `deal_presig` deals a presignature (`R₀ = k·G`, `K_i` public); it can be used only after `bind` fixes the session transcript (message, co-signer nonces, every other challenge input) and public randomness `β` drawn afterwards gives `δ = H(β ‖ R₀ ‖ τ)`, `k' = k + δ`, `R' = R₀ + δ·G`. `nonce_point` gives `k'·P` on any base. `respond` gives `s_i = k'_i + c·x_i`, checked by `s_i·G = K'_i + c·X_i`. A presignature is bound once and a nonce answers once (ownership plus id sets). | `robust.rs`, `registers.rs` |
 | Reshare | Zero-sum-mask resharing to a new committee, with constant share size across epochs. Requires `\|S_old\| ≥ t+1`; the padding covers `Δ_old·sk`; the scale grows to `lcm(S_old, n_new!)` when the subnet grows. | `dkg.rs::reshare` |
 
 In a two-of-two deployment the user's share is held outside the subnet, so the subnet alone cannot produce a signature.
 
 **Coordinator canister** (`crates/tsr-canister`):
-- stores registers;
+- stores registers, each with an owner principal. A generated register becomes active when `t` distinct nodes post the same `(ct, X)` for the owner's `request_seal`. An imported register (`import_register`) becomes active when `t` nodes approve it (`approve_import`) after verifying its proof under the label of the principal that imported it;
+- accepts unseal and signing work only for an owner's request (`request_sign(reg, msg)`), so the message always comes from the owner; each request yields one session;
 - accepts an unseal only if `v·G − M = X`, and derives every node's verification share `X_i` itself from the mask commitments;
-- checks that nonce commitments lie on one polynomial of degree `< t`;
-- computes the Ed25519 challenge;
+- checks that presignature commitments lie on one polynomial of degree `< t`, and refuses a presignature that has ever started a session;
+- fixes the session transcript, then draws the subnet's random tape (`raw_rand`) and re-randomizes the presignature (`R' = R₀ + δ·G`);
+- computes the Ed25519 challenge from `R'` itself;
 - checks every signature share on-chain, blames failing nodes, combines `t` valid shares, and verifies the final signature;
 - enforces one use per signing session.
 
@@ -71,8 +74,20 @@ Labels:
   - a node that does not prove is excluded;
   - silent nodes are not blamed;
   - too many faults gives `TooManyFaults`.
-- **[P]** Optimistic unseal soundness: a wrong partial `D_i·e` multiplies the combination by `e^{λ'_i}`, with `λ'_i = Δ·S·λ_i` invertible mod `q`. Either decoding fails, or `v` shifts by a non-zero amount mod `q` and the point check fails. The only undetected case, `e^{λ'_i} = 1`, leaves `v` correct.
+- **[L]/[P]** Optimistic unseal soundness (`docs/SIGNING-AND-UNSEAL-PROOFS.md` §B, Theorem B1): any accepted value gives shares of `x`, however the partials were produced, including partials chosen after seeing the honest ones by a computationally unbounded adversary (`optimistic_accept_sound`). If verified partials still fail the check, the fault lies in the mask dealing and is handled as below; no node is blamed for it.
+- **[P]** Optimistic unseal privacy (Theorem B2): the adversary's view, including a failed first combination, is an efficient function of its view in the protocol that proves every partial, so the optimistic path reveals nothing that protocol does not.
 - **[T]** DKG bias: the attacker's hit rate on a target bit of `h` is 0.51 with the masked DKG (0.50 for a fair coin) over 300 trials.
+
+**Mask dealings and register ownership** (`docs/SIGNING-AND-UNSEAL-PROOFS.md` §C, §D)
+- **[L]/[A]** The labelled consistency proof is complete and special-sound (`consistency_complete`, `extract_c1`, `extract_c2`, `extract_ec`, `extract_exact` in `lean/TSR/Consistency.lean`), under the same low-order and strong-root assumptions as the class-group DLEQ.
+- **[P]** Theorem C: with at most `t − 1` corrupt mask dealers, round 3 never drops an honest dealer, drops every inconsistent one, completes with a correct result, blames no node, and reveals nothing about `x`.
+- **[P]** Theorem D: a party other than the owner, together with up to `t − 1` nodes, can neither obtain a register whose secret is related to the owner's by a known offset (a copied or mauled ciphertext fails the proof under its own label) nor obtain a signature or decryption on an input the owner did not request.
+- **[T]** `crates/tsr-chains/tests/dealing_and_import.rs` (inconsistent dealers alone and mixed with corrupt and silent nodes; refused relabelled, mauled and tampered proofs; an import that unseals to the imported `x`) and `crates/tsr-pic/tests/tsr_on_replica.rs` (activation at `t` matching node posts; a copied import never activates; a non-owner's sign request is refused).
+
+**Signing under concurrent sessions** (`docs/SIGNING-AND-UNSEAL-PROOFS.md` §A)
+- **[P]** Theorem A: with bound, re-randomized presignatures, Schnorr-family signing (Ed25519, BIP340, RedPallas) is unforgeable against an adversary that sees every presignature in advance, runs any number of sessions concurrently, chooses each message adaptively, corrupts up to `t − 1` nodes and, in a two-of-two deployment, holds the user's key; random oracle model, reduction to the discrete logarithm. ECDSA uses the same construction as Groth–Shoup (EUROCRYPT 2022, Theorem 5). FCMP++ and CLSAG are covered by the same simulation.
+- **[L]** The algebra the proof uses: the share check is exact (`bound_share_check`); the final nonce is uniform whatever the adversary fixed before the beacon (`rerand_fiber_card`); the simulator's presignatures and challenges have the real joint distribution (`presig_sim_bijective`) and its responses are the real ones (`presig_sim_response`, `presig_sim_verifies`); reusing a presignature reveals the key (`presig_reuse_reveals_key`); the identity behind the ROS attack (`ros_combination`).
+- **[T]** The polynomial-time ROS attack (Benhamouda et al., EUROCRYPT 2021) forges against unbound presignatures over 253 concurrent sessions, and fails against bound ones; the canister draws `raw_rand` after fixing the transcript and refuses a reused presignature (`tests/ros_attack.rs`, `tsr-pic/tests/tsr_on_replica.rs`).
 
 **Chain programs**, each checked by that chain's reference code:
 
@@ -106,9 +121,7 @@ Measured on a shared 24-core x86-64 server; the minimum CPU time over many runs.
 
 ## 6. Open questions
 
-1. Soundness of optimistic unseal against an adversary that chooses its partials after seeing the honest ones, and whether a failed combination can leak anything.
-2. The padding size for zero-sum-mask resharing, and the choice `S = n_max!` when a key moves between subnet sizes.
-3. Whether the hash-to-class-group construction for `g₂` (`setup.rs::hash_to_gq`) leaves its discrete log relative to `g` unknown.
-4. Class-group DLEQ parameters: 128-bit challenge, 40-bit statistical hiding, responses over ℤ.
-5. Nonce handling under concurrent signing sessions (ROS-style attacks).
-6. The decomposition used for threshold FCMP++ SA+L (only `y` shared; `x` held by the wallet, as in the FCMP++ crate's multisig design).
+1. The padding size for zero-sum-mask resharing, and the choice `S = n_max!` when a key moves between subnet sizes.
+2. Whether the hash-to-class-group construction for `g₂` (`setup.rs::hash_to_gq`) leaves its discrete log relative to `g` unknown.
+3. Class-group DLEQ parameters: 128-bit challenge, 40-bit statistical hiding, responses over ℤ.
+4. The decomposition used for threshold FCMP++ SA+L (only `y` shared; `x` held by the wallet, as in the FCMP++ crate's multisig design).

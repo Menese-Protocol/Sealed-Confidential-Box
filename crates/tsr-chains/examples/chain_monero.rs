@@ -36,11 +36,17 @@ fn main() {
         let z = mask_in - pseudo_mask;
         let d = z * h;
         // ---- nonces: α = α_u + k_sub; A = α·G, AH = α·Hp(P) (second register op: k·Hp(P)) ----
+        let presig = subnet.deal_presig(); // dealt in advance; R0 public
+        // everything the CLSAG challenge hashes except the subnet's nonce is fixed BEFORE the beacon
         let a_u = rs();
-        let (k_sh, k_pub) = subnet.deal_nonce();
+        let msg: [u8; 32] = rand::thread_rng().gen();
+        let mut transcript: Vec<u8> = ring.iter().flat_map(|m| m.iter().flat_map(|p| p.compress().to_bytes())).collect();
+        for p in [ki, pseudo_out, d, a_u * G, a_u * h] { transcript.extend_from_slice(p.compress().as_bytes()); }
+        transcript.extend_from_slice(&msg);
+        let bound = subnet.bind(presig, &transcript, &draw_beacon());
+        let (k_sh, k_pub) = (bound.shares, bound.r);
         let a = a_u * G + k_pub;
         let ah = a_u * h + subnet.open_point(&k_sh, &h);
-        let msg: [u8; 32] = rand::thread_rng().gen();
         let (d_inv8, cp, cc, c1, mut s) = clsag_ring(&ring, &ki, &pseudo_out, &msg, &d, pi, &a, &ah);
         // ---- s_pi = α - c_p·x - c_c·z  =  (α_u - c_p x_u - c_c z) + Σλ(k_i - c_p x_i) ----
         let cp_b = big(&cp);

@@ -1,0 +1,9 @@
+[package]
+name = "tsr-core"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-free fixed-width GCD core of tsr-cl; the unit extracted to Lean with Aeneas."
+license = "Apache-2.0"
+authors = ["Menese DeFi Team"]
+
+[dependencies]

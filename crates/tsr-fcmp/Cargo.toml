@@ -1,0 +1,26 @@
+[package]
+name = "tsr-fcmp"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = ["Menese DeFi Team"]
+edition = "2021"
+description = "Threshold (TSR subnet) FCMP++ Spend-Authorization-and-Linkability proofs, checked by Monero's own verifier"
+publish = false
+
+[dependencies]
+tsr-cl = { path = "../tsr-cl" }
+tsr-chains = { path = "../tsr-chains" }
+monero-fcmp-plus-plus = { git = "https://github.com/kayabaNerve/fcmp-plus-plus", rev = "15ef71140944b5b5d2feff0e58569b71f34c84a2", features = ["std"] }
+multiexp = { git = "https://github.com/kayabaNerve/fcmp-plus-plus", rev = "15ef71140944b5b5d2feff0e58569b71f34c84a2", features = ["std", "batch"] }
+dalek-ff-group = { git = "https://github.com/kayabaNerve/fcmp-plus-plus", rev = "15ef71140944b5b5d2feff0e58569b71f34c84a2" }
+ciphersuite = { git = "https://github.com/kayabaNerve/fcmp-plus-plus", rev = "15ef71140944b5b5d2feff0e58569b71f34c84a2", features = ["ed25519"] }
+monero-generators = { git = "https://github.com/kayabaNerve/fcmp-plus-plus", rev = "15ef71140944b5b5d2feff0e58569b71f34c84a2" }
+curve25519-dalek = "4"
+blake2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+num-bigint = "0.4"
+
+# the FCMP++ workspace's own patches (needed to build its crates)
+[patch.crates-io]
+lazy_static = { git = "https://github.com/rust-lang-nursery/lazy-static.rs", rev = "5735630d46572f1e5377c8f2ba0f79d18f53b10c" }
+crypto-bigint = { git = "https://github.com/kayabaNerve/crypto-bigint", branch = "c-repr" }

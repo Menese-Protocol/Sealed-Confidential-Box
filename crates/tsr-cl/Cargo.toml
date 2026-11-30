@@ -1,0 +1,25 @@
+[package]
+name = "tsr-cl"
+version = "0.1.0"
+edition = "2021"
+description = "Threshold Secret Registers: fast class-group arithmetic (pure Rust)."
+license = "Apache-2.0"
+authors = ["Menese DeFi Team"]
+
+[dependencies]
+tsr-core = { path = "../tsr-core" }
+num-bigint = { version = "0.4", features = ["rand"] }
+rand = "0.8"
+sha2 = "0.10"
+num-integer = "0.1"
+num-traits = "0.2"
+
+[dev-dependencies]
+curve25519-dalek = { version = "4.1.3", features = ["rand_core"] }
+k256 = { version = "0.13.4", features = ["arithmetic", "schnorr"] }
+rand = "0.8"
+libc = "0.2"
+num-bigint = { version = "0.4", features = ["rand"] }
+
+[profile.release]
+debug = 1

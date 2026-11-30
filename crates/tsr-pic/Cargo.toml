@@ -1,0 +1,24 @@
+[package]
+name = "tsr-pic"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = ["Menese DeFi Team"]
+edition = "2021"
+description = "TSR on DFINITY replica code (PocketIC): 13 node principals + the TSR coordinator canister"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+tsr-cl = { path = "../tsr-cl" }
+tsr-chains = { path = "../tsr-chains" }
+pocket-ic = "13.0"
+candid = "0.10"
+url = "2"
+num-bigint = "0.4"
+curve25519-dalek = "4"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+ic-agent = "=0.39.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+ed25519-consensus = "2"

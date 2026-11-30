@@ -1,0 +1,19 @@
+name = "tsr"
+defaultTargets = ["TSR"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "TSR"
+moreLeanArgs = ["-j", "2"]
+
+[[lean_exe]]
+name = "tsr_ref"
+root = "RefMain"
+
+[[lean_exe]]
+name = "tsr_check"
+root = "CheckMain"

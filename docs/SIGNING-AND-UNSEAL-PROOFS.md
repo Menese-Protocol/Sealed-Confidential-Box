@@ -224,6 +224,9 @@ So the optimistic path reveals nothing about `x`. This holds whether round 1 suc
   - corrupt partials (fallback; only corrupt nodes blamed);
   - refusal to prove;
   - too many faults.
+- **[T]** `crates/tsr-chains/tests/corrupt_partials_detected.rs`: over 300 unseals with four corrupt nodes, round 1
+  succeeds exactly when no corrupt node is in it, and only corrupt nodes are blamed. Each simulated corrupt node
+  shifts its partial by its own `g^{e_i}`, so the shifts of several corrupt nodes do not cancel in the combination.
 
 ---
 
@@ -339,6 +342,7 @@ Code: `crates/tsr-canister/src/lib.rs`, and `registers.rs::{import_request, acce
 ```
 cd crates/tsr-chains && cargo test --release --test ros_attack -- --nocapture
 cd crates/tsr-chains && cargo test --release --test optimistic_unseal
+cd crates/tsr-chains && cargo test --release --test corrupt_partials_detected -- --nocapture
 cd crates/tsr-chains && cargo test --release --test dealing_and_import -- --nocapture
 cd crates/tsr-canister && cargo build --release --target wasm32-unknown-unknown
 cd crates/tsr-pic && cargo test --release --test tsr_on_replica -- --nocapture

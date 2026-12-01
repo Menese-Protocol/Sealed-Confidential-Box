@@ -40,6 +40,7 @@ fn optimistic_unseal_all_behaviours() {
     for _ in 0..6 {
         let u = robust.unseal_with(&reg, &Behaviour { corrupt: corrupt.clone(), ..Default::default() }).unwrap();
         assert!(u.blamed.iter().all(|b| corrupt.contains(b)), "honest node blamed: {:?}", u.blamed);
+        assert_eq!(u.optimistic, !u.round1.iter().any(|i| corrupt.contains(i)), "round 1 {:?}", u.round1);
         if !u.optimistic { fell_back += 1; assert!(!u.blamed.is_empty() && u.proofs_checked >= 5); }
         blamed_all.extend(u.blamed.clone());
         assert_correct(&subnet, &reg, &u);

@@ -51,6 +51,7 @@ cd lean && ./verify.sh
 # on DFINITY replica code
 (cd crates/tsr-canister && cargo build --release --target wasm32-unknown-unknown)
 (cd crates/tsr-pic && POCKET_IC_BIN=/path/to/pocket-ic-server cargo test --release)
+# REPLICA_URL: a local replica, for example the one `dfx start` runs (dfx 0.26 or later)
 (cd crates/tsr-pic && REPLICA_URL=http://127.0.0.1:<port> cargo run --release --example real_replica)
 ```
 

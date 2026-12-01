@@ -98,6 +98,9 @@ pub struct Unsealed<C: Curve> {
     pub blamed: Vec<u32>,
     /// true when round 1 (bare partials, no proofs) succeeded
     pub optimistic: bool,
+    /// the nodes whose bare partials formed round 1 (of the final pass, after any round-3 re-dealing),
+    /// sorted; with no corrupt node among them round 1 succeeds, with one it must fail
+    pub round1: Vec<u32>,
     /// class-group DLEQ proofs generated / verified for this unseal (0 / 0 on the happy path)
     pub proofs_made: u32,
     pub proofs_checked: u32,
@@ -123,6 +126,15 @@ pub struct Behaviour {
     pub no_proof: Vec<u32>,
     /// mask dealers (0..t) whose ciphertext encrypts a value other than their committed one
     pub bad_dealers: Vec<usize>,
+}
+
+/// The shift a simulated corrupt node adds to its partial: g^{e_i} with e_i = SHA-256(label || i).
+/// A single shared shift g can cancel out when the Lagrange coefficients of the corrupt nodes in the
+/// chosen set sum to zero (the combined value is then still correct, and the fault goes unseen).
+/// Distinct exponents make such a cancellation negligible, so a corrupt set is always detected.
+fn corrupt_shift(ctx: &Ctx, g: &Form, i: u32) -> Form {
+    let e = BigUint::from_bytes_be(&Sha256::new().chain_update(b"tsr-sim-corrupt-shift/").chain_update(i.to_be_bytes()).finalize());
+    pow(ctx, g, &e)
 }
 
 /// One mask dealer's contribution; the dealer keeps (m, r) until the unseal completes, so that it can
@@ -252,10 +264,11 @@ impl<'a, C: Curve> Robust<'a, C> {
         loop {
             let (m_sh, m_coms, m_pub, m_ct) = self.aggregate(&contribs, &dealers);
             let ct = s.pk.add(&reg.ct, &m_ct);
-            // what node i publishes as its partial (honest: c1^{sk_i}; corrupt: shifted by g)
+            // what node i publishes as its partial (honest: c1^{sk_i}; corrupt: shifted by g^{e_i}, with a
+            // different e_i per node, so the shifts of several corrupt nodes do not cancel in the combination)
             let publish = |i: u32| -> Form {
                 let d = pow(&s.ctx, &ct.0, &sk[(i - 1) as usize]);
-                if bh.corrupt.contains(&i) { nucomp(&s.ctx, &d, &s.setup.g) } else { d }
+                if bh.corrupt.contains(&i) { nucomp(&s.ctx, &d, &corrupt_shift(&s.ctx, &s.setup.g, i)) } else { d }
             };
             // node i's proof for its published partial (an honest node proves c1^{sk_i}; a corrupt node
             // cannot prove a wrong partial; a `no_proof` node refuses)
@@ -281,6 +294,8 @@ impl<'a, C: Curve> Robust<'a, C> {
                 let i = order.pop().ok_or(RobustError::TooManyFaults)?;
                 round1.push((i, publish(i)));
             }
+            let mut round1_ids: Vec<u32> = round1.iter().map(|(i, _)| *i).collect();
+            round1_ids.sort();
             let outcome = match check(&round1) {
                 Some(v) => Some((v, first)),
                 None => {
@@ -311,7 +326,7 @@ impl<'a, C: Curve> Robust<'a, C> {
                 let vks: Vec<C::P> = (1..=s.n).map(|i| C::add(&vg, &C::neg(&eval_commit::<C>(&m_coms, i)))).collect();
                 blamed.sort();
                 dealers_blamed.sort();
-                return Ok(Unsealed { shares, vks, blamed, optimistic, proofs_made, proofs_checked, v, mask_coms: m_coms,
+                return Ok(Unsealed { shares, vks, blamed, optimistic, round1: round1_ids, proofs_made, proofs_checked, v, mask_coms: m_coms,
                                      dealers_blamed, dealer_proofs_checked: dealer_proofs });
             }
             // ---- round 3: the dealing is inconsistent; every remaining dealer proves its contribution ----
